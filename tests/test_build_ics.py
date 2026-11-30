@@ -403,6 +403,27 @@ class StardomGridTests(unittest.TestCase):
         with self.assertRaises(self.builder.StardomGridChanged):
             self.builder.scrape_stardom()
 
+    def test_scrape_fails_loudly_when_a_grid_fetch_fails(self):
+        """The /en/ site 404'd from 2026-11-07 and a 503 / timeout hit in Oct; each time the
+        build swallowed the error and published the calendar with Stardom's shows missing."""
+        def _fetch(url, binary=False):
+            if url.endswith("10"):
+                raise OSError("HTTP Error 404: Not Found")
+            return STARDOM_GRID
+
+        self.builder.fetch = _fetch
+        self.builder.datetime = FixedStardomDatetime
+        self.builder.STARDOM_DETAIL_LOOKAHEAD = -1
+
+        with self.assertRaises(self.builder.StardomFetchFailed):
+            self.builder.scrape_stardom()
+
+    def test_bell_time_comes_from_the_japanese_main_show_label_not_the_autograph_session(self):
+        page = ("<dt>お渡し会 開始</dt><dd>12:10</dd><dt>開場</dt><dd>12:15</dd>"
+                "<dt>本戦開始時間</dt><dd>13:00</dd>")
+
+        self.assertEqual((13, 0), self.builder.parse_stardom_bell(page))
+
     def test_scrape_tolerates_a_genuinely_empty_month(self):
         def _fetch(url, binary=False):
             return STARDOM_GRID if "ym=" in url and url.endswith("09") else "<html></html>"
@@ -421,14 +442,14 @@ class StardomGridTests(unittest.TestCase):
 
         def _fetch(url, binary=False):
             seen.append(url)
-            return STARDOM_GRID if "ym=" in url else "The start time for the main event 16:00"
+            return STARDOM_GRID if "ym=" in url else "本戦開始時間 16:00"
 
         self.builder.fetch = _fetch
         self.builder.datetime = FixedStardomDatetime
         self.builder.scrape_stardom()
 
-        self.assertIn("https://wwr-stardom.com/en/event/20260906-korakuen/", seen)
-        self.assertIn("https://wwr-stardom.com/en/schedule/20260912-yokohama/", seen)
+        self.assertIn("https://wwr-stardom.com/event/20260906-korakuen/", seen)
+        self.assertIn("https://wwr-stardom.com/schedule/20260912-yokohama/", seen)
 
 
 class FixedStardomDatetime:
@@ -514,6 +535,63 @@ class StardomInfoBoxTests(unittest.TestCase):
         out = self.builder.scrape_stardom()
 
         self.assertNotIn("2026-10-19", out)
+
+
+# Real markup shape from the Japanese wwr-stardom.com/schedule/ (captured 2026-12-01), which
+# replaced the English /en/ site: venues are Japanese, titles mostly English.
+def jp_show(slug, date, title, place):
+    return (f'<a href="https://wwr-stardom.com/schedule/{slug}/" class="pc_only">'
+            f'<div class="box_game">{title}</div></a>'
+            f'<li class="info_box"><div class="info_text"><p class="date">{date} sat</p>'
+            f'<h2 class="title">{title}</h2><p class="place">{place}</p></div>'
+            f'<a href="https://wwr-stardom.com/schedule/{slug}/">チケット詳細</a></li>')
+
+
+class StardomEnglishTests(unittest.TestCase):
+    def setUp(self):
+        self.builder = load_builder()
+        self.builder.STARDOM_DETAIL_LOOKAHEAD = -1
+        self.builder.datetime = FixedStardomDatetime
+
+    def scrape(self, page):
+        self.builder.fetch = lambda url, binary=False: (
+            page if "ym=202610" in url else "<html></html>")
+        return self.builder.scrape_stardom()
+
+    def test_a_known_japanese_venue_is_shown_in_english(self):
+        out = self.scrape(jp_show("20261010_korakuen", "2026.10.10",
+                                  "STARDOM in KORAKUEN 2026 Oct.", "東京・後楽園ホール"))
+
+        self.assertEqual("Korakuen Hall, Tokyo", out["2026-10-10"]["venue"])
+
+    def test_an_unlisted_japanese_venue_falls_back_to_the_city_in_the_slug(self):
+        out = self.scrape(jp_show("20261011_chunichi_day1", "2026.10.11",
+                                  "STARDOM in SAKAE", "どこかの新しい会場"))
+
+        self.assertEqual("Chunichi Day1", out["2026-10-11"]["venue"])
+
+    def test_english_inside_japanese_brackets_is_kept_and_stage_words_translated(self):
+        clean = self.builder.clean_stardom_name
+
+        self.assertEqual("NEW YEAR STARS 2027 in SAKAE (Day1)",
+                         clean("NEW YEAR STARS 2027 in SAKAE～Day1～"))
+        self.assertEqual("CINDERELLA TOURNAMENT 2027 (Opening Night)",
+                         clean("CINDERELLA TOURNAMENT 2027 ～開幕戦～"))
+        self.assertEqual("CINDERELLA TOURNAMENT 2027 (Final)",
+                         clean("CINDERELLA TOURNAMENT 2027 〜優勝決定戦〜"))
+        self.assertEqual("STARDOM NEW YEAR DREAM 2027",
+                         clean("STARDOM NEW YEAR DREAM 2027 〜ばいぽいロードFINAL〜"))
+
+    def test_an_all_japanese_title_is_named_after_the_venue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "stardom.json").write_text('{"shows": []}', encoding="utf-8")
+            self.builder.DATA = Path(tmp)
+            self.builder.scrape_stardom = lambda: {
+                "2027-03-10": {"name": "", "venue": "Korakuen Hall, Tokyo", "hm": None}}
+
+            events = self.builder.stardom_events()
+
+        self.assertEqual("Stardom — Korakuen Hall, Tokyo", events[0].summary)
 
 
 def vevent(uid, day):

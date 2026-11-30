@@ -77,8 +77,10 @@ def api_covered_dates(day, hm, tz):
     return dates
 
 # Stardom scraper (best-effort): official WordPress site, monthly grid + per-show detail page.
-STARDOM_MONTH = "https://wwr-stardom.com/en/schedule/?ym={ym}"
-STARDOM_DETAIL = "https://wwr-stardom.com/en/{kind}/{slug}/"
+# The English /en/ site was taken down on 2026-11-07 (404); the Japanese pages carry the
+# same markup, with mostly-English show names and Japanese venue names.
+STARDOM_MONTH = "https://wwr-stardom.com/schedule/?ym={ym}"
+STARDOM_DETAIL = "https://wwr-stardom.com/{kind}/{slug}/"
 STARDOM_MONTHS = 4              # months of grid to enumerate from the current JST month
 STARDOM_DETAIL_LOOKAHEAD = 40  # only fetch a detail page for a bell time within N days
 STARDOM_VENUE_HINT = {         # nicer LOCATION for common slug tokens; else title-cased token
@@ -86,6 +88,32 @@ STARDOM_VENUE_HINT = {         # nicer LOCATION for common slug tokens; else tit
     "otaku": "Ota Ward Gymnasium, Tokyo",
     "ota": "Ota Ward Gymnasium, Tokyo",
 }
+# Japanese <p class="place"> -> English. English names are the ones the old /en/ site used
+# (recovered from this calendar's git history) unless marked "ours" -- the /en/ site never
+# named those. An unlisted Japanese venue falls back to the slug's English city token.
+STARDOM_VENUE_EN = {
+    "東京・後楽園ホール": "Korakuen Hall, Tokyo",
+    "後楽園ホール": "Korakuen Hall, Tokyo",
+    "東京・両国国技館": "Ryogoku Kokugikan, Tokyo",
+    "横浜武道館": "Yokohama Budokan",
+    "神奈川・横浜武道館": "Yokohama Budokan",
+    "京都・KBSホール": "KBS Hall, Kyoto",
+    "愛知・中日ホール": "Aichi Chunichi Hall",
+    "仙台PIT": "Sendai PIT",
+    "ライトキューブ宇都宮": "Light Cube Utsunomiya",
+    "アクリエひめじ 展示場A": "Acrie Himeji Exhibition Hall A",
+    "神戸サンボーホール 2F大展示場": "Kobe Sanbo Hall, 2nd Floor Exhibition Hall",
+    "静岡・ふじさんめっせ（富士市）": "Fujisan Messe, Fuji City, Shizuoka",
+    "エディオンアリーナ大阪 第１競技場": "Edion Arena Osaka, First Gymnasium",
+    "岡山コンベンションセンター3階コンベンションホール": "Okayama Convention Center, 3rd Floor Convention Hall",
+    "高松シンボルタワー": "Takamatsu Symbol Tower",  # ours
+    "アスティとくしま": "Asty Tokushima",  # ours
+    "広島サンプラザホール": "Hiroshima Sun Plaza Hall",  # ours
+    "ツインメッセ静岡 南館B": "Twin Messe Shizuoka, South Hall B",  # ours
+    "古河市イーエス中央運動公園はなもも体育館": "Hanamomo Gymnasium, Koga, Ibaraki",  # ours
+}
+STARDOM_STAGE_EN = {"開幕戦": "Opening Night", "優勝決定戦": "Final"}  # tournament stage tags
+JP_CHARS = r"[　-鿿＀-￯]"
 
 
 def fetch(url, binary=False):
@@ -309,6 +337,10 @@ class StardomGridChanged(Exception):
     """The monthly grid still lists shows but the markup no longer parses."""
 
 
+class StardomFetchFailed(Exception):
+    """A monthly grid page could not be fetched (404 / 503 / timeout)."""
+
+
 def stardom_month_shows(html_text):
     """Parse a monthly grid page -> [(YYYYMMDD, kind, slug, name)] for Stardom's OWN shows.
 
@@ -357,11 +389,11 @@ def stardom_info_boxes(html_text):
 
 
 def parse_stardom_bell(html_text):
-    """Detail page -> (h, m) bell time or None. Uses the precise English phrase so it does
-    not pick up the autograph-session time (Japanese 開始 is ambiguous)."""
+    """Detail page -> (h, m) bell time or None. Uses the precise label 本戦開始時間
+    ("main show start time") so it does not pick up the autograph session (お渡し会 開始)."""
     import html as _html
     t = re.sub(r"\s+", " ", _html.unescape(re.sub(r"<[^>]+>", " ", html_text)))
-    m = re.search(r"start time for the main event\s*(\d{1,2}):(\d{2})", t)
+    m = re.search(r"本戦開始時間\s*(\d{1,2}):(\d{2})", t)
     if not m:
         return None
     h, mi = int(m.group(1)), int(m.group(2))
@@ -371,12 +403,15 @@ def parse_stardom_bell(html_text):
 def clean_stardom_name(n):
     n = re.sub(r"^Sammy presents\s*", "", n, flags=re.I)
     n = n.replace("5★STAR", "5STAR").replace("5☆STAR", "5STAR")
-    n = re.split(r"[　-鿿＀-￯]", n)[0]  # drop trailing JP venue text
+    for jp, en in STARDOM_STAGE_EN.items():
+        n = n.replace(jp, en)
+    n = re.sub(r"\s*[～〜]\s*([ -~]+?)\s*[～〜]", r" (\1)", n)  # SAKAE～Day1～ -> SAKAE (Day1)
+    n = re.split(JP_CHARS, n)[0]  # drop trailing JP venue text
     return re.sub(r"\s+", " ", n).strip()
 
 
 def scrape_stardom():
-    """Best-effort: {date_str: {'name','venue','hm'}} from the official site, {} on total failure."""
+    """{date_str: {'name','venue','hm'}} from the official site; raises if a grid page fails."""
     today = datetime.now(JST).date()
     months, y, mo = [], today.year, today.month
     for _ in range(STARDOM_MONTHS):
@@ -388,8 +423,9 @@ def scrape_stardom():
         try:
             page = fetch(STARDOM_MONTH.format(ym=ym))
         except Exception as e:
-            print(f"  ! Stardom grid {ym} failed: {e}", file=sys.stderr)
-            continue
+            # Publishing without this month drops its shows from subscribers' calendars;
+            # failing keeps yesterday's file up and sends the failure email instead.
+            raise StardomFetchFailed(f"Stardom grid {ym} failed: {e}") from e
         found = stardom_month_shows(page)
         # The page advertising box_game while the link parse comes back empty means the
         # markup moved under us -- not that Stardom announced nothing. Never publish that
@@ -401,9 +437,6 @@ def scrape_stardom():
         raise StardomGridChanged(
             "wwr-stardom.com grid lists shows but none parsed for " + ", ".join(blind)
             + " -- the schedule markup changed; fix stardom_month_shows().")
-    if not pages:
-        return {}
-
     # A month grid also spills the adjacent months' edge days, so pool every INFORMATION
     # list before resolving: whichever page a show is tiled on, it gets the clean entry.
     info = {}
@@ -414,12 +447,15 @@ def scrape_stardom():
     for found, _ in pages:
         for ymd, kind, slug, name in found:
             entry = info.get(slug)
+            token = slug[8:].lstrip("-_")
+            slug_venue = STARDOM_VENUE_HINT.get(token, re.sub(r"[-_]", " ", token).title())
             if entry:
                 ds, name, venue = entry
+                if re.search(JP_CHARS, venue):
+                    venue = STARDOM_VENUE_EN.get(venue, slug_venue)
             else:
                 ds = f"{ymd[:4]}-{ymd[4:6]}-{ymd[6:]}"
-                token = slug[8:].lstrip("-_")
-                venue = STARDOM_VENUE_HINT.get(token, token.replace("-", " ").title())
+                venue = slug_venue
             if ds in out:
                 continue
             try:
@@ -463,8 +499,9 @@ def stardom_events():
             continue
         b, s = baseline.get(ds), scraped.get(ds)
         hm = (s or {}).get("hm") or parse_bell((b or {}).get("time"))  # scrape time first, never invent
-        name = (b or {}).get("name") or (s or {}).get("name") or "Stardom"
         venue = (b or {}).get("venue") or (s or {}).get("venue") or ""
+        name = ((b or {}).get("name") or (s or {}).get("name")
+                or (f"Stardom — {venue}" if venue else "Stardom"))
         summary = "Stardom" + name[7:] if name.lower().startswith("stardom") else f"Stardom — {name}"
         desc = (f"Bell {hm[0]:02d}:{hm[1]:02d} JST." if hm else "Bell time not yet announced.")
         events.append(Event(
